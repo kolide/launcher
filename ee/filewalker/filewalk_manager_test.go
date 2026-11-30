@@ -72,17 +72,15 @@ func TestManager_WalksOnSchedule(t *testing.T) {
 
 func TestManager_ChoosesDueStrategy(t *testing.T) {
 	t.Parallel()
-	for _, tt := range []struct {
-		strategy string
-	}{
-		{},
-		{strategy: ""},
-		{strategy: dueStrategyStrict},
-		{strategy: "bogus"},
+	for _, st := range []string{
+		"",
+		dueStrategyStrict,
+		dueStrategyHeartbeat,
+		"bogus",
 	} {
-		t.Run(tt.strategy, func(t *testing.T) {
+		t.Run(st, func(t *testing.T) {
 			t.Parallel()
-			runManagerTestWithStrategy(t, tt.strategy, func(h *managerHarness) {
+			runManagerTestWithStrategy(t, st, func(h *managerHarness) {
 				h.setConfig("dotenv", dotenvCfg)
 				h.setConfig("host_keys", hostKeysCfg)
 				h.seedLastWalk("dotenv", 2*time.Hour)
@@ -92,11 +90,31 @@ func TestManager_ChoosesDueStrategy(t *testing.T) {
 
 				require.Equal(t, time.Now().Unix(), h.lastWalk("dotenv"))
 
-				if tt.strategy == dueStrategyStrict {
+				if st == dueStrategyStrict {
 					// not due, so not ran
 					require.Equal(t, seeded, h.lastWalk("host_keys"))
 				} else {
 					require.Equal(t, time.Now().Unix(), h.lastWalk("host_keys"))
+				}
+			})
+		})
+	}
+}
+
+// All strategies should walk anything unwalked.
+func TestManager_BothStrategiesWalkOnStart(t *testing.T) {
+	t.Parallel()
+	for _, st := range []string{dueStrategyHeartbeat, dueStrategyStrict} {
+		t.Run(st, func(t *testing.T) {
+			t.Parallel()
+			runManagerTestWithStrategy(t, st, func(h *managerHarness) {
+				h.setConfig("dotenv", dotenvCfg)
+				h.setConfig("host_keys", hostKeysCfg)
+
+				h.start()
+
+				for _, cfgName := range []string{"dotenv", "host_keys"} {
+					require.Equal(t, time.Now().Unix(), h.lastWalk(cfgName))
 				}
 			})
 		})

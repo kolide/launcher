@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// The sole non-default due strategy, dueStrict
 const dueStrategyStrict = "strict"
+const dueStrategyHeartbeat = "heartbeat"
 
 // dueStrict returns the filewalkConfig names which are immediately due for walking. Anything
 // last walked in the future, not walked, or failing to parse when it walked are included.
