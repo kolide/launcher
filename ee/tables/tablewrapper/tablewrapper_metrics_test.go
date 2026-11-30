@@ -33,12 +33,24 @@ func TestCall_recordsTableHealthMetrics(t *testing.T) { //nolint:paralleltest
 		require.NoError(t, mp.Shutdown(context.Background()))
 	})
 
+	// waitThenReturn blocks until the call's context is done, then returns a little later, so
+	// generate sees the context end before the result arrives.
+	waitThenReturn := func(ctx context.Context, queryContext table.QueryContext) ([]map[string]string, error) {
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond)
+		return nil, ctx.Err()
+	}
+
 	testCases := []struct {
-		name          string
-		gen           table.GenerateFunc
-		expectedQuery int64
-		expectedError int64
-		expectedEmpty int64
+		name              string
+		gen               table.GenerateFunc
+		opts              []TablePluginOption
+		cancelCall        bool // the caller's context is cancelled before the call
+		expectedQuery     int64
+		expectedError     int64
+		expectedEmpty     int64
+		expectedTimeout   int64
+		expectedCancelled int64
 	}{
 		{
 			name: "success with rows",
@@ -71,6 +83,20 @@ func TestCall_recordsTableHealthMetrics(t *testing.T) { //nolint:paralleltest
 			expectedQuery: 1,
 			expectedError: 1,
 		},
+		{
+			name:            "timeout",
+			gen:             waitThenReturn,
+			opts:            []TablePluginOption{WithTableGenerateTimeout(10 * time.Millisecond)},
+			expectedQuery:   1,
+			expectedTimeout: 1,
+		},
+		{
+			name:              "cancelled by the caller is not a timeout",
+			gen:               waitThenReturn,
+			cancelCall:        true,
+			expectedQuery:     1,
+			expectedCancelled: 1,
+		},
 	}
 
 	// Each subtest uses its own table name, so its data points don't mix with other subtests'.
@@ -82,8 +108,13 @@ func TestCall_recordsTableHealthMetrics(t *testing.T) { //nolint:paralleltest
 
 			tableName := "test_metrics_" + tt.name
 			healthBefore := tableHealth.countsFor(tableName)
-			w := New(mockFlags, multislogger.NewNopLogger(), tableName, nil, tt.gen)
-			w.Call(t.Context(), map[string]string{"action": "generate", "context": "{}"})
+			w := New(mockFlags, multislogger.NewNopLogger(), tableName, nil, tt.gen, tt.opts...)
+			callCtx, cancel := context.WithCancel(t.Context())
+			if tt.cancelCall {
+				cancel()
+			}
+			w.Call(callCtx, map[string]string{"action": "generate", "context": "{}"})
+			cancel()
 
 			var rm metricdata.ResourceMetrics
 			require.NoError(t, reader.Collect(t.Context(), &rm))
@@ -91,9 +122,10 @@ func TestCall_recordsTableHealthMetrics(t *testing.T) { //nolint:paralleltest
 			require.Equal(t, tt.expectedQuery, counterValueForTable(t, &rm, "launcher.tablewrapper.query", tableName), "query counter")
 			require.Equal(t, tt.expectedError, counterValueForTable(t, &rm, "launcher.tablewrapper.error", tableName), "error counter")
 			require.Equal(t, tt.expectedEmpty, counterValueForTable(t, &rm, "launcher.tablewrapper.empty", tableName), "empty counter")
+			require.Equal(t, tt.expectedTimeout, counterValueForTable(t, &rm, "launcher.tablewrapper.timeout", tableName), "timeout counter")
 
 			// The health summary must agree with the counters
-			require.Equal(t, TableCounts{Name: tableName, Query: tt.expectedQuery, Error: tt.expectedError, Empty: tt.expectedEmpty}, tableHealth.countsFor(tableName).since(healthBefore))
+			require.Equal(t, TableCounts{Name: tableName, Query: tt.expectedQuery, Error: tt.expectedError, Empty: tt.expectedEmpty, Timeout: tt.expectedTimeout, Cancelled: tt.expectedCancelled}, tableHealth.countsFor(tableName).since(healthBefore))
 		})
 	}
 }

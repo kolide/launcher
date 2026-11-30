@@ -2,6 +2,7 @@ package tablewrapper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/pprof"
@@ -203,6 +204,14 @@ func (wt *wrappedTable) generate(ctx context.Context, queryContext table.QueryCo
 		return result.rows, result.err
 	case <-ctx.Done():
 		observability.TablewrapperQueryCounter.Add(ctx, 1, wt.metricAttrs)
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// The caller gave up on the query (e.g. osquery dropped the connection) before our timeout.
+			tableHealth.record(wt.name, outcomeCancelled, time.Since(queryStartTime))
+			span.AddEvent("generate_cancelled")
+			err := fmt.Errorf("querying %s: %w", wt.name, ctx.Err())
+			observability.SetError(span, err)
+			return nil, err
+		}
 		queriedColumns := columnsFromConstraints(queryContext)
 		wt.slogger.Log(ctx, slog.LevelWarn,
 			"query timed out",

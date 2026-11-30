@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -16,10 +17,14 @@ const (
 	// healthReportInterval is short because the ticker only advances while the device is awake,
 	// and a restart loses the open window: a long interval would miss devices with short sessions.
 	healthReportInterval = 1 * time.Hour
+	// maxTablesPerRecord keeps each record under the log shipper's 8 KB limit per log line, even with
+	// long table names and large counts; a longer line is dropped whole. Windows with more tables
+	// are logged as several records that share window_start and window_end.
+	maxTablesPerRecord = 25
 )
 
-// HealthReporter periodically logs one table_health_summary record with the per-table
-// outcomes since the previous record. The log shipper adds device and org identifiers.
+// HealthReporter periodically logs table_health_summary records with the per-table
+// outcomes since the previous report, split into parts of at most maxTablesPerRecord tables. The log shipper adds device and org identifiers.
 // Counts live in memory, so the open window is lost when launcher stops.
 type HealthReporter struct {
 	knapsack    types.Knapsack
@@ -74,14 +79,21 @@ func (r *HealthReporter) report(ctx context.Context) {
 	}
 
 	enrollmentDetails := r.knapsack.GetEnrollmentDetails()
-	r.slogger.Log(ctx, slog.LevelInfo,
-		"table_health_summary",
-		"schema_version", healthSummarySchemaVersion,
-		"window_start", windowStart.UTC().Format(time.RFC3339),
-		"window_end", windowEnd.UTC().Format(time.RFC3339),
-		"os_name", enrollmentDetails.OSName,
-		"os_version", enrollmentDetails.OSVersion,
-		"arch", runtime.GOARCH,
-		"tables", tables,
-	)
+	parts := (len(tables) + maxTablesPerRecord - 1) / maxTablesPerRecord
+	part := 0
+	for chunk := range slices.Chunk(tables, maxTablesPerRecord) {
+		part++
+		r.slogger.Log(ctx, slog.LevelInfo,
+			"table_health_summary",
+			"schema_version", healthSummarySchemaVersion,
+			"window_start", windowStart.UTC().Format(time.RFC3339),
+			"window_end", windowEnd.UTC().Format(time.RFC3339),
+			"part", part,
+			"parts", parts,
+			"os_name", enrollmentDetails.OSName,
+			"os_version", enrollmentDetails.OSVersion,
+			"arch", runtime.GOARCH,
+			"tables", chunk,
+		)
+	}
 }

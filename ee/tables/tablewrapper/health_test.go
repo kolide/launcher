@@ -3,6 +3,7 @@ package tablewrapper
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"runtime"
 	"strings"
@@ -38,12 +39,13 @@ func (h *healthRecorder) countsFor(tableName string) TableCounts {
 // TotalMs and MaxMs are left out: they depend on how long the calls really took.
 func (c TableCounts) since(earlier TableCounts) TableCounts {
 	return TableCounts{
-		Name:     c.Name,
-		Query:    c.Query - earlier.Query,
-		Error:    c.Error - earlier.Error,
-		Empty:    c.Empty - earlier.Empty,
-		Timeout:  c.Timeout - earlier.Timeout,
-		NoWorker: c.NoWorker - earlier.NoWorker,
+		Name:      c.Name,
+		Query:     c.Query - earlier.Query,
+		Error:     c.Error - earlier.Error,
+		Empty:     c.Empty - earlier.Empty,
+		Timeout:   c.Timeout - earlier.Timeout,
+		Cancelled: c.Cancelled - earlier.Cancelled,
+		NoWorker:  c.NoWorker - earlier.NoWorker,
 	}
 }
 
@@ -59,6 +61,7 @@ func TestHealthRecorder_record(t *testing.T) {
 		{name: "empty", outcomes: []queryOutcome{outcomeEmpty}, expected: TableCounts{Query: 1, Empty: 1}},
 		{name: "error", outcomes: []queryOutcome{outcomeError}, expected: TableCounts{Query: 1, Error: 1}},
 		{name: "timeout is a query but not an error", outcomes: []queryOutcome{outcomeTimeout}, expected: TableCounts{Query: 1, Timeout: 1}},
+		{name: "cancelled is a query but not an error", outcomes: []queryOutcome{outcomeCancelled}, expected: TableCounts{Query: 1, Cancelled: 1}},
 		{name: "no worker is not a query", outcomes: []queryOutcome{outcomeNoWorker}, expected: TableCounts{NoWorker: 1}},
 		{
 			name:     "mixed",
@@ -259,6 +262,8 @@ type loggedSummary struct {
 	SchemaVersion int           `json:"schema_version"`
 	WindowStart   time.Time     `json:"window_start"`
 	WindowEnd     time.Time     `json:"window_end"`
+	Part          int           `json:"part"`
+	Parts         int           `json:"parts"`
 	OSName        string        `json:"os_name"`
 	OSVersion     string        `json:"os_version"`
 	Arch          string        `json:"arch"`
@@ -298,7 +303,7 @@ func TestHealthReporter_report(t *testing.T) {
 	// left out; query, total_ms and max_ms are always present.
 	var raw map[string]any
 	require.NoError(t, json.Unmarshal([]byte(logs.String()), &raw))
-	for _, key := range []string{"msg", "level", "schema_version", "window_start", "window_end", "os_name", "os_version", "arch", "tables", "component"} {
+	for _, key := range []string{"msg", "level", "schema_version", "window_start", "window_end", "part", "parts", "os_name", "os_version", "arch", "tables", "component"} {
 		require.Contains(t, raw, key)
 	}
 	require.Equal(t, []any{
@@ -312,6 +317,8 @@ func TestHealthReporter_report(t *testing.T) {
 	require.Equal(t, "INFO", logged[0].Level)
 	require.Equal(t, healthSummarySchemaVersion, logged[0].SchemaVersion)
 	require.False(t, logged[0].WindowEnd.Before(logged[0].WindowStart))
+	require.Equal(t, 1, logged[0].Part)
+	require.Equal(t, 1, logged[0].Parts)
 	require.Equal(t, "macOS", logged[0].OSName)
 	require.Equal(t, "26.7.1", logged[0].OSVersion)
 	require.Equal(t, runtime.GOARCH, logged[0].Arch)
@@ -319,6 +326,69 @@ func TestHealthReporter_report(t *testing.T) {
 	// Nothing is logged when no table was queried
 	r.report(t.Context())
 	require.Len(t, summaries(t, logs), 1)
+}
+
+// sendBufferMaxWriteBytes mirrors maxWriteBytes in pkg/sendbuffer: the log shipper drops any
+// longer log line whole.
+const sendBufferMaxWriteBytes = 8 * 1024
+
+func TestHealthReporter_reportStaysUnderShipperLineLimit(t *testing.T) {
+	t.Parallel()
+
+	// Log the way the log shipper does (see logshipper.SlogHandler): JSON with the source block,
+	// plus the identifying attributes it adds. Values are longer than real ones on purpose.
+	logs := &threadsafebuffer.ThreadSafeBuffer{}
+	long := strings.Repeat("x", 64)
+	slogger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{AddSource: true})).With(
+		"launcher_version", long, "os", long, "osquery_version", long, "device_id", long,
+		"munemo", long, "organization_id", long, "serial_number", long,
+	)
+	k := typesmocks.NewKnapsack(t)
+	k.On("Slogger").Return(slogger)
+	k.On("TableHealthReportingEnabled").Return(true)
+	k.On("GetEnrollmentDetails").Return(types.EnrollmentDetails{OSName: long, OSVersion: long})
+
+	r := NewHealthReporter(k)
+	r.recorder = newHealthRecorder()
+
+	// Worst case: more tables than launcher registers, long names, every count non-zero and large.
+	const tableCount = 150
+	names := make(map[string]bool, tableCount)
+	for i := range tableCount {
+		name := fmt.Sprintf("kolide_%03d_%s", i, strings.Repeat("n", 56))
+		names[name] = true
+		r.recorder.tables[name] = &tableStats{
+			counts: TableCounts{Name: name, Query: 99_999_999, Error: 99_999_999, Empty: 99_999_999, Timeout: 99_999_999, Cancelled: 99_999_999, NoWorker: 99_999_999},
+			total:  999_999 * time.Hour,
+			max:    999 * time.Hour,
+		}
+	}
+
+	r.report(t.Context())
+
+	expectedParts := (tableCount + maxTablesPerRecord - 1) / maxTablesPerRecord
+	var parts []loggedSummary
+	for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
+		require.LessOrEqual(t, len(line), sendBufferMaxWriteBytes, "a record over the limit is dropped by the log shipper")
+		var s loggedSummary
+		require.NoError(t, json.Unmarshal([]byte(line), &s))
+		parts = append(parts, s)
+	}
+	require.Len(t, parts, expectedParts)
+
+	// The parts share the window, are numbered 1..parts, and list every table exactly once
+	for i, p := range parts {
+		require.Equal(t, i+1, p.Part)
+		require.Equal(t, expectedParts, p.Parts)
+		require.Equal(t, parts[0].WindowStart, p.WindowStart)
+		require.Equal(t, parts[0].WindowEnd, p.WindowEnd)
+		require.LessOrEqual(t, len(p.Tables), maxTablesPerRecord)
+		for _, table := range p.Tables {
+			require.True(t, names[table.Name], "unexpected or repeated table %s", table.Name)
+			delete(names, table.Name)
+		}
+	}
+	require.Empty(t, names, "every table must be reported")
 }
 
 func TestHealthReporter_reportWhenDisabled(t *testing.T) {

@@ -15,24 +15,27 @@ const (
 	outcomeEmpty
 	outcomeError
 	outcomeTimeout
+	outcomeCancelled
 	outcomeNoWorker
 )
 
 // TableCounts holds per-table query outcomes for one reporting window.
-// Every completed call counts as a query; timeouts are queries but not errors.
+// Every completed call counts as a query; timeouts and cancelled calls are queries but not errors.
+// A call is cancelled when the caller (osquery) gives up on it before the table's timeout.
 // TotalMs and MaxMs cover the calls counted in Query: the time they took in total, and the
 // longest single call. A call that times out counts for as long as we waited for it.
 // Zero outcome counts are left out of the JSON to keep the record under the log shipper's
 // 8 KB limit per log line; a missing count means 0.
 type TableCounts struct {
-	Name     string `json:"name"`
-	Query    int64  `json:"query"`
-	Error    int64  `json:"error,omitempty"`
-	Empty    int64  `json:"empty,omitempty"`
-	Timeout  int64  `json:"timeout,omitempty"`
-	NoWorker int64  `json:"no_worker,omitempty"`
-	TotalMs  int64  `json:"total_ms"`
-	MaxMs    int64  `json:"max_ms"`
+	Name      string `json:"name"`
+	Query     int64  `json:"query"`
+	Error     int64  `json:"error,omitempty"`
+	Empty     int64  `json:"empty,omitempty"`
+	Timeout   int64  `json:"timeout,omitempty"`
+	Cancelled int64  `json:"cancelled,omitempty"`
+	NoWorker  int64  `json:"no_worker,omitempty"`
+	TotalMs   int64  `json:"total_ms"`
+	MaxMs     int64  `json:"max_ms"`
 }
 
 // tableStats is the running state for one table. Durations are kept at full resolution and
@@ -91,6 +94,8 @@ func (h *healthRecorder) record(tableName string, outcome queryOutcome, elapsed 
 		s.counts.Error++
 	case outcomeTimeout:
 		s.counts.Timeout++
+	case outcomeCancelled:
+		s.counts.Cancelled++
 	}
 	s.counts.Query++
 	s.total += elapsed
