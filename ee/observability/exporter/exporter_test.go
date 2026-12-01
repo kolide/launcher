@@ -866,8 +866,6 @@ func Test_setNewGlobalProvider_doesNotModifyAttrs(t *testing.T) { //nolint:paral
 	}
 }
 
-// testTraceReceiver is a minimal OTLP trace receiver that reports the resource attributes
-// attached to each span it receives, keyed by span name.
 type testTraceReceiver struct {
 	coltracepb.UnimplementedTraceServiceServer
 	received chan map[string]map[string]string
@@ -907,7 +905,6 @@ func Test_addAttributesFromOsquery_exportsAllAttrs(t *testing.T) { //nolint:para
 
 	for _, tt := range tests { //nolint:paralleltest
 		t.Run(tt.name, func(t *testing.T) {
-			// Stand up a local ingest server to receive the exported spans
 			var listenConfig net.ListenConfig
 			listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
 			require.NoError(t, err)
@@ -960,7 +957,6 @@ func Test_addAttributesFromOsquery_exportsAllAttrs(t *testing.T) { //nolint:para
 				traceExporter.setNewGlobalProvider(true)
 			}
 
-			// Now that the attributes are in, anything we export should carry all of them
 			spanName := ulid.New()
 			traceExporter.providerLock.Lock()
 			_, span := traceExporter.tracerProvider.Tracer("test").Start(t.Context(), spanName)

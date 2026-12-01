@@ -63,7 +63,7 @@ type TelemetryExporter struct {
 	ctx                       context.Context // nolint:containedctx
 	cancel                    context.CancelFunc
 	interrupted               atomic.Bool
-	providerBuilt             atomic.Bool // whether the global providers currently carry our resource attributes
+	providerBuilt             atomic.Bool
 }
 
 // NewTelemetryExporter sets up our telemetry (traces and soon metrics) to be exported via OTLP over HTTP.
@@ -167,8 +167,7 @@ func hasRequiredEnrollmentDetails(details types.EnrollmentDetails) bool {
 }
 
 // addAttributesFromOsquery waits for enrollment details to be available
-// and then adds the relevant attributes, replacing the global providers
-// if they were already built without those attributes.
+// and then adds the relevant attributes
 func (t *TelemetryExporter) addAttributesFromOsquery() {
 	// Wait until enrollment details are available
 	retryTimeout := time.Now().Add(3 * time.Minute)
@@ -184,10 +183,6 @@ func (t *TelemetryExporter) addAttributesFromOsquery() {
 		if hasRequiredEnrollmentDetails(enrollmentDetails) {
 			t.addAttributesFromEnrollmentDetails(enrollmentDetails)
 
-			// Resources are immutable: providers that were built before these attributes
-			// arrived will not pick them up until they are replaced, so replace them now.
-			// We have to rebuild the exporter too -- the current one is shut down along
-			// with the provider it was attached to.
 			if t.providerBuilt.Load() {
 				t.setNewGlobalProvider(true)
 			}
@@ -228,8 +223,6 @@ func (t *TelemetryExporter) setNewGlobalProvider(rebuildExporter bool) {
 	t.attrLock.RLock()
 	defer t.attrLock.RUnlock()
 
-	// Set while holding attrLock, so that attributes added after this point know
-	// that they need to replace the providers to be exported.
 	t.providerBuilt.Store(true)
 
 	// Make sure we have the most up-to-date gomaxprocs attr -- fetch it fresh every time.
