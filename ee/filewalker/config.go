@@ -135,8 +135,11 @@ type (
 
 	// specification for a single walk run
 	walkSpec struct {
-		roots    []string              // the unique, top-level absolute paths to walk
-		activate map[string]matcherSet // uppermost path => all new matchers applicable
+		// the unique, top-level absolute paths to walk
+		roots    []string
+		// mapping of the uppermost path to all net new matchers to activate. Matchers
+		// still applicable from parent paths are not repeated.
+		activate map[string]matcherSet
 		matchers []*matcher
 	}
 )
