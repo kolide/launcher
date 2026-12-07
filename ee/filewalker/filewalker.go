@@ -93,7 +93,7 @@ func (f *filewalker) Filewalk(ctx context.Context) {
 				return activeMatchers, nil
 			}
 			if ctx.Err() != nil {
-				f.slogger.Log(ctx, slog.LevelDebug, "file walk interrupted by context error")
+				f.slogger.Log(ctx, slog.LevelDebug, "file walk interrupted by context error", "err", ctx.Err())
 				return matcherSet{}, filepath.SkipAll
 			}
 
@@ -113,6 +113,7 @@ func (f *filewalker) Filewalk(ctx context.Context) {
 			)
 		}
 		if ctx.Err() != nil {
+			f.slogger.Log(ctx, slog.LevelDebug, "file walk interrupted by context error", "err", ctx.Err())
 			return
 		}
 	}
@@ -122,6 +123,7 @@ func (f *filewalker) Filewalk(ctx context.Context) {
 	filesMatched := make(map[string]int, len(results))
 	for _, m := range f.spec.matchers {
 		if ctx.Err() != nil {
+			f.slogger.Log(ctx, slog.LevelDebug, "file walk interrupted by context error", "err", ctx.Err())
 			return
 		}
 		f.storeResults(ctx, m.name, results[m.name])
