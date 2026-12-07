@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"iter"
 	"log/slog"
 	"maps"
 	"path/filepath"
@@ -136,13 +137,83 @@ type (
 	// specification for a single walk run
 	walkSpec struct {
 		// the unique, top-level absolute paths to walk
-		roots    []string
+		roots []string
 		// mapping of the uppermost path to all net new matchers to activate. Matchers
 		// still applicable from parent paths are not repeated.
 		activate map[string]matcherSet
 		matchers []*matcher
 	}
 )
+
+// matcherSet is never modified in place; methods return a new set when it changes.
+// Sets are shared between a directory and its children during a walk.
+type matcherSet struct{ ms []*matcher }
+
+func newMatcherSet(ms ...*matcher) matcherSet {
+	return matcherSet{}.with(matcherSet{ms})
+}
+
+// empty returns true when the set is empty.
+func (s matcherSet) empty() bool { return len(s.ms) == 0 }
+
+// with returns a copy of itself with the passed matchers, if any, included.
+func (s matcherSet) with(add matcherSet) matcherSet {
+	if add.empty() {
+		return s
+	}
+
+	// Most calls in a walk add nothing. O(N^2) on low N is free
+	// compared to a walk.
+	out := slices.Clone(s.ms)
+	for _, m := range add.ms {
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return matcherSet{out}
+}
+
+// withoutSkipping returns a copy of itself without matchers which skip the passed directory.
+func (s matcherSet) withoutSkipping(dir string) matcherSet {
+	skips := func(m *matcher) bool { return m.shouldSkipDir(dir) }
+	if !slices.ContainsFunc(s.ms, skips) {
+		return s
+	}
+	return matcherSet{slices.DeleteFunc(slices.Clone(s.ms), skips)}
+}
+
+// matching returns all matchers in the set which match the DirEntry.
+func (s matcherSet) matching(path string, d fs.DirEntry) iter.Seq[*matcher] {
+	return func(yield func(*matcher) bool) {
+		for _, m := range s.ms {
+			if m.matches(path, d) && !yield(m) {
+				return
+			}
+		}
+	}
+}
+
+// shouldSkipDir returns true if any skipDirs matches this directory.
+func (m *matcher) shouldSkipDir(dir string) bool {
+	for _, skipDirRegex := range m.skipDirs {
+		if skipDirRegex.MatchString(dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *matcher) matches(path string, d fs.DirEntry) bool {
+	if m.fileType != nil && !m.fileType.matches(d.Type()) {
+		return false
+	}
+
+	if m.fileName != nil && !m.fileName.MatchString(filepath.Base(path)) {
+		return false
+	}
+
+	return true
+}
 
 // resolve realizes all passed server filewalkConfigs into a walkSpec that associates
 // which filtered results belong to which filewalkConfig by name.
