@@ -70,6 +70,57 @@ func TestManager_WalksOnSchedule(t *testing.T) {
 	})
 }
 
+func TestManager_ChoosesDueStrategy(t *testing.T) {
+	t.Parallel()
+	for _, st := range []string{
+		"",
+		dueStrategyStrict,
+		dueStrategyHeartbeat,
+		"bogus",
+	} {
+		t.Run(st, func(t *testing.T) {
+			t.Parallel()
+			runManagerTestWithStrategy(t, st, func(h *managerHarness) {
+				h.setConfig("dotenv", dotenvCfg)
+				h.setConfig("host_keys", hostKeysCfg)
+				h.seedLastWalk("dotenv", 2*time.Hour)
+				seeded := h.seedLastWalk("host_keys", 4*time.Hour-30*time.Minute)
+
+				h.start()
+
+				require.Equal(t, time.Now().Unix(), h.lastWalk("dotenv"))
+
+				if st == dueStrategyStrict {
+					// not due, so not ran
+					require.Equal(t, seeded, h.lastWalk("host_keys"))
+				} else {
+					require.Equal(t, time.Now().Unix(), h.lastWalk("host_keys"))
+				}
+			})
+		})
+	}
+}
+
+// All strategies should walk anything unwalked.
+func TestManager_BothStrategiesWalkOnStart(t *testing.T) {
+	t.Parallel()
+	for _, st := range []string{dueStrategyHeartbeat, dueStrategyStrict} {
+		t.Run(st, func(t *testing.T) {
+			t.Parallel()
+			runManagerTestWithStrategy(t, st, func(h *managerHarness) {
+				h.setConfig("dotenv", dotenvCfg)
+				h.setConfig("host_keys", hostKeysCfg)
+
+				h.start()
+
+				for _, cfgName := range []string{"dotenv", "host_keys"} {
+					require.Equal(t, time.Now().Unix(), h.lastWalk(cfgName))
+				}
+			})
+		})
+	}
+}
+
 // Ping should walk every config immediately, even those not due.
 func TestManager_PingWalksAllImmediately(t *testing.T) {
 	t.Parallel()
@@ -285,26 +336,6 @@ func TestManager_InterruptBeforeExecute(t *testing.T) {
 	})
 }
 
-// due should return config names ready to walk.
-func Test_due(t *testing.T) {
-	t.Parallel()
-
-	now := time.Unix(1_000_000, 0)
-	cfgs := map[string]filewalkConfig{
-		"never_walked": {WalkInterval: duration(time.Hour)},
-		"future":       {WalkInterval: duration(time.Hour)},
-		"not_due":      {WalkInterval: duration(time.Hour)},
-		"elapsed":      {WalkInterval: duration(time.Hour)},
-	}
-	lastWalks := map[string]time.Time{
-		"future":  now.Add(24 * time.Hour), // clock moved back
-		"not_due": now.Add(-59 * time.Minute),
-		"elapsed": now.Add(-time.Hour),
-	}
-
-	require.ElementsMatch(t, []string{"elapsed", "future", "never_walked"}, due(now, cfgs, lastWalks))
-}
-
 type managerHarness struct {
 	t            *testing.T
 	root         string
@@ -344,6 +375,10 @@ func (s *countingStore) holdSet(key []byte) chan struct{} {
 
 // runManagerTest runs body in a synctest bubble with a fresh manager; time only advances while every goroutine is blocked.
 func runManagerTest(t *testing.T, body func(h *managerHarness)) {
+	runManagerTestWithStrategy(t, dueStrategyStrict, body)
+}
+
+func runManagerTestWithStrategy(t *testing.T, strategy string, body func(h *managerHarness)) {
 	synctest.Test(t, func(t *testing.T) {
 		slogger := multislogger.NewNopLogger()
 		root := t.TempDir()
@@ -361,6 +396,7 @@ func runManagerTest(t *testing.T, body func(h *managerHarness)) {
 		k := typesmocks.NewKnapsack(t)
 		k.On("FilewalkConfigStore").Return(cfgStore)
 		k.On("FilewalkResultsStore").Return(resultsStore)
+		k.On("FilewalkDueStrategy").Return(strategy).Maybe()
 
 		h := &managerHarness{
 			t:            t,
