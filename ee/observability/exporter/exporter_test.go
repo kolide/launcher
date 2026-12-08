@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"runtime"
 	"slices"
 	"sync"
@@ -18,13 +19,16 @@ import (
 	storageci "github.com/kolide/launcher/v2/ee/agent/storage/ci"
 	"github.com/kolide/launcher/v2/ee/agent/types"
 	typesmocks "github.com/kolide/launcher/v2/ee/agent/types/mocks"
+	"github.com/kolide/launcher/v2/ee/gowrapper"
 	"github.com/kolide/launcher/v2/ee/observability/bufspanprocessor"
 	"github.com/kolide/launcher/v2/pkg/log/multislogger"
 	"github.com/kolide/launcher/v2/pkg/threadsafebuffer"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
 )
 
 func TestMain(m *testing.M) {
@@ -859,5 +863,123 @@ func Test_setNewGlobalProvider_doesNotModifyAttrs(t *testing.T) { //nolint:paral
 	for range 3 {
 		traceExporter.setNewGlobalProvider(true)
 		require.Equal(t, expectedAttrs, traceExporter.attrs, "building the provider must not reorder or overwrite attrs")
+	}
+}
+
+type testTraceReceiver struct {
+	coltracepb.UnimplementedTraceServiceServer
+	received chan map[string]map[string]string
+}
+
+func (r *testTraceReceiver) Export(_ context.Context, req *coltracepb.ExportTraceServiceRequest) (*coltracepb.ExportTraceServiceResponse, error) {
+	resourceAttrsBySpanName := make(map[string]map[string]string)
+	for _, resourceSpans := range req.GetResourceSpans() {
+		resourceAttrs := make(map[string]string)
+		for _, attr := range resourceSpans.GetResource().GetAttributes() {
+			resourceAttrs[attr.GetKey()] = attr.GetValue().GetStringValue()
+		}
+		for _, scopeSpans := range resourceSpans.GetScopeSpans() {
+			for _, span := range scopeSpans.GetSpans() {
+				resourceAttrsBySpanName[span.GetName()] = resourceAttrs
+			}
+		}
+	}
+	r.received <- resourceAttrsBySpanName
+	return &coltracepb.ExportTraceServiceResponse{}, nil
+}
+
+func Test_addAttributesFromOsquery_exportsAllAttrs(t *testing.T) { //nolint:paralleltest
+	tests := []struct {
+		name                        string
+		providerBuiltBeforeAttrsAdd bool
+	}{
+		{
+			name:                        "enrollment details available before the provider is built",
+			providerBuiltBeforeAttrsAdd: false,
+		},
+		{
+			name:                        "enrollment details arrive after the provider is built",
+			providerBuiltBeforeAttrsAdd: true,
+		},
+	}
+
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			var listenConfig net.ListenConfig
+			listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			receiver := &testTraceReceiver{received: make(chan map[string]map[string]string, 100)}
+			ingestServer := grpc.NewServer()
+			coltracepb.RegisterTraceServiceServer(ingestServer, receiver)
+			gowrapper.Go(t.Context(), multislogger.NewNopLogger(), func() {
+				ingestServer.Serve(listener) //nolint:errcheck
+			})
+			t.Cleanup(ingestServer.Stop)
+
+			mockKnapsack := typesmocks.NewKnapsack(t)
+			mockKnapsack.On("TraceIngestServerURL").Return(listener.Addr().String())
+			mockKnapsack.On("UpdateChannel").Return("nightly").Maybe()
+			mockKnapsack.On("GetRunID").Return(ulid.New()).Maybe()
+			mockKnapsack.On("GetEnrollmentDetails").Return(types.EnrollmentDetails{
+				OsqueryVersion: "5.20.0",
+				OSName:         "macOS",
+				OSVersion:      "15.1",
+				Hostname:       "test-hostname",
+			})
+
+			ctx, cancel := context.WithCancel(t.Context())
+			traceExporter := &TelemetryExporter{
+				knapsack:                  mockKnapsack,
+				bufSpanProcessor:          bufspanprocessor.NewBufSpanProcessor(500),
+				slogger:                   multislogger.NewNopLogger(),
+				attrs:                     []attribute.KeyValue{attribute.String("service.version", "1.2.3")},
+				attrLock:                  sync.RWMutex{},
+				ingestClientAuthenticator: newClientAuthenticator("test token", true),
+				ingestAuthToken:           "test token",
+				ingestUrl:                 listener.Addr().String(),
+				disableIngestTLS:          true,
+				enabled:                   true,
+				traceSamplingRate:         1.0,
+				gomaxprocsAttrValue:       &atomic.Int64{},
+				batchTimeout:              100 * time.Millisecond,
+				ctx:                       ctx,
+				cancel:                    cancel,
+			}
+			t.Cleanup(func() {
+				traceExporter.Interrupt(errors.New("test"))
+			})
+
+			if tt.providerBuiltBeforeAttrsAdd {
+				traceExporter.setNewGlobalProvider(true)
+			}
+			traceExporter.addAttributesFromOsquery()
+			if !tt.providerBuiltBeforeAttrsAdd {
+				traceExporter.setNewGlobalProvider(true)
+			}
+
+			spanName := ulid.New()
+			traceExporter.providerLock.Lock()
+			_, span := traceExporter.tracerProvider.Tracer("test").Start(t.Context(), spanName)
+			traceExporter.providerLock.Unlock()
+			span.End()
+
+			var resourceAttrs map[string]string
+			require.Eventually(t, func() bool {
+				select {
+				case resourceAttrsBySpanName := <-receiver.received:
+					var ok bool
+					resourceAttrs, ok = resourceAttrsBySpanName[spanName]
+					return ok
+				default:
+					return false
+				}
+			}, 10*time.Second, 50*time.Millisecond, "span created after attributes were added was never exported")
+
+			require.Equal(t, "1.2.3", resourceAttrs["service.version"])
+			require.Equal(t, "5.20.0", resourceAttrs["launcher.osquery_version"])
+			require.Equal(t, "macOS", resourceAttrs["os.name"])
+			require.Equal(t, "15.1", resourceAttrs["os.version"])
+			require.Contains(t, resourceAttrs, gomaxprocsAttrKey)
+		})
 	}
 }
