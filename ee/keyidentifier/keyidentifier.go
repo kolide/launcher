@@ -166,10 +166,10 @@ func (kIdentifier *KeyIdentifier) attemptPem(keyBytes []byte) (*KeyInfo, error) 
 		return ki, nil
 
 	case "DSA PRIVATE KEY":
-		if key, err := ssh.ParseDSAPrivateKey(block.Bytes); err == nil {
-			ki.Bits = len(key.Y.Bytes()) * 8
+		if bits, err := dsaPrivateKeyBits(block.Bytes); err == nil {
+			ki.Bits = bits
 		}
-		ki.Type = ssh.KeyAlgoDSA //nolint:staticcheck
+		ki.Type = keyAlgoDSA
 		ki.Format = "openssh"
 		return ki, nil
 
