@@ -161,6 +161,8 @@ type DesktopUsersProcessesRunner struct {
 	elevated bool
 	// cachedMenuData is the cached label values of the currently displayed menu data, used for detecting changes
 	cachedMenuData *menuItemCache
+	// deviceTrustRebrand is the cached value of the DeviceTrustRebrand flag
+	deviceTrustRebrand syncatomic.Bool
 }
 
 // processRecord is used to track spawned desktop processes.
@@ -200,6 +202,7 @@ func New(k types.Knapsack, messenger runnerserver.Messenger, opts ...desktopUser
 	}
 
 	runner.slogger = k.Slogger().With("component", "desktop_runner")
+	runner.deviceTrustRebrand.Store(k.DeviceTrustRebrand())
 
 	elevated, err := currentprocess.IsElevated()
 	if err != nil {
@@ -657,15 +660,18 @@ func (r *DesktopUsersProcessesRunner) FlagsChanged(ctx context.Context, flagKeys
 		r.updateIntervalChanged(ctx, r.knapsack.DesktopUpdateInterval())
 	}
 
-	// Handle DeviceTrustRebrand changes
+	// Handle DeviceTrustRebrand changes -- only restarting if the flag has actually changed
 	if keys.Contains(flagKeys, keys.DeviceTrustRebrand) {
-		r.slogger.Log(ctx, slog.LevelInfo,
-			"device trust rebrand changed by control server, restarting desktop processes",
-			"device_trust_rebrand", r.knapsack.DeviceTrustRebrand(),
-		)
-		// processes restart with the new icons on the next update interval
-		r.killDesktopProcesses(ctx)
-		return
+		newValue := r.knapsack.DeviceTrustRebrand()
+		if oldValue := r.deviceTrustRebrand.Swap(newValue); oldValue != newValue {
+			r.slogger.Log(ctx, slog.LevelInfo,
+				"device trust rebrand changed by control server, restarting desktop processes",
+				"device_trust_rebrand", newValue,
+			)
+			// processes restart with the new icons on the next update interval
+			r.killDesktopProcesses(ctx)
+			return
+		}
 	}
 
 	// Handle DesktopGoMaxProcs changes
