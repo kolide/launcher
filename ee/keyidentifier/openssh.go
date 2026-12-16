@@ -54,6 +54,10 @@ func ParseOpenSSHPrivateKey(keyBytes []byte) (*KeyInfo, error) {
 		// We ought be able to get the size of the key, but I don't see
 		// how it's exposed. The ssh.PublicKey type is very bare.
 		// ki.Bits = len(pubKey.Parameters().Y.Bytes()) * 8
+	} else if isDSAPublicKey(w.PubKey) {
+		ki.Type = keyAlgoDSA
+		ki.FingerprintSHA256 = fingerprintSHA256(w.PubKey)
+		ki.FingerprintMD5 = fingerprintMD5(w.PubKey)
 	}
 
 	return ki, nil
