@@ -161,6 +161,14 @@ type DesktopUsersProcessesRunner struct {
 	elevated bool
 	// cachedMenuData is the cached label values of the currently displayed menu data, used for detecting changes
 	cachedMenuData *menuItemCache
+	// deviceTrustRebrand is the cached value of the DeviceTrustRebrand flag
+	deviceTrustRebrand syncatomic.Bool
+	// desktopGoMaxProcs is the cached value of the DesktopGoMaxProcs flag
+	desktopGoMaxProcs syncatomic.Int64
+	// desktopEnabled is the cached value of the DesktopEnabled flag
+	desktopEnabled syncatomic.Bool
+	// kolideServerURL is the cached value of the KolideServerURL flag
+	kolideServerURL syncatomic.Value
 }
 
 // processRecord is used to track spawned desktop processes.
@@ -200,6 +208,10 @@ func New(k types.Knapsack, messenger runnerserver.Messenger, opts ...desktopUser
 	}
 
 	runner.slogger = k.Slogger().With("component", "desktop_runner")
+	runner.deviceTrustRebrand.Store(k.DeviceTrustRebrand())
+	runner.desktopGoMaxProcs.Store(int64(k.DesktopGoMaxProcs()))
+	runner.desktopEnabled.Store(k.DesktopEnabled())
+	runner.kolideServerURL.Store(k.KolideServerURL())
 
 	elevated, err := currentprocess.IsElevated()
 	if err != nil {
@@ -649,7 +661,10 @@ func (r *DesktopUsersProcessesRunner) FlagsChanged(ctx context.Context, flagKeys
 
 	// Handle KolideServerURL changes -- update the hostname displayed in the debug menu
 	if keys.Contains(flagKeys, keys.KolideServerURL) {
-		r.refreshMenu()
+		newValue := r.knapsack.KolideServerURL()
+		if oldValue, _ := r.kolideServerURL.Swap(newValue).(string); oldValue != newValue {
+			r.refreshMenu()
+		}
 	}
 
 	// Handle DesktopUpdateInterval changes
@@ -657,27 +672,34 @@ func (r *DesktopUsersProcessesRunner) FlagsChanged(ctx context.Context, flagKeys
 		r.updateIntervalChanged(ctx, r.knapsack.DesktopUpdateInterval())
 	}
 
-	// Handle DeviceTrustRebrand changes
+	// Handle DeviceTrustRebrand changes -- only restarting if the flag has actually changed
 	if keys.Contains(flagKeys, keys.DeviceTrustRebrand) {
-		r.slogger.Log(ctx, slog.LevelInfo,
-			"device trust rebrand changed by control server, restarting desktop processes",
-			"device_trust_rebrand", r.knapsack.DeviceTrustRebrand(),
-		)
-		// processes restart with the new icons on the next update interval
-		r.killDesktopProcesses(ctx)
-		return
+		newValue := r.knapsack.DeviceTrustRebrand()
+		if oldValue := r.deviceTrustRebrand.Swap(newValue); oldValue != newValue {
+			r.slogger.Log(ctx, slog.LevelInfo,
+				"device trust rebrand changed by control server, restarting desktop processes",
+				"device_trust_rebrand", newValue,
+			)
+			// processes restart with the new icons on the next update interval
+			r.killDesktopProcesses(ctx)
+			return
+		}
 	}
 
-	// Handle DesktopGoMaxProcs changes
+	// Handle DesktopGoMaxProcs changes -- only restarting if the flag has actually changed
 	if keys.Contains(flagKeys, keys.DesktopGoMaxProcs) {
-		r.slogger.Log(ctx, slog.LevelInfo,
-			"desktop go max procs changed by control server, restarting desktop processes",
-			"new_value", r.knapsack.DesktopGoMaxProcs(),
-		)
-		// Kill existing processes so they restart with the new GOMAXPROCS limit
-		r.killDesktopProcesses(ctx)
-		// Note: processes will automatically restart on the next update interval
-		return
+		newValue := int64(r.knapsack.DesktopGoMaxProcs())
+		if oldValue := r.desktopGoMaxProcs.Swap(newValue); oldValue != newValue {
+			r.slogger.Log(ctx, slog.LevelInfo,
+				"desktop go max procs changed by control server, restarting desktop processes",
+				"new_value", newValue,
+				"old_value", oldValue,
+			)
+			// Kill existing processes so they restart with the new GOMAXPROCS limit
+			r.killDesktopProcesses(ctx)
+			// Note: processes will automatically restart on the next update interval
+			return
+		}
 	}
 
 	// Handle DesktopEnabled changes
@@ -685,12 +707,17 @@ func (r *DesktopUsersProcessesRunner) FlagsChanged(ctx context.Context, flagKeys
 		return
 	}
 
+	desktopEnabled := r.knapsack.DesktopEnabled()
+	if oldValue := r.desktopEnabled.Swap(desktopEnabled); oldValue == desktopEnabled {
+		return
+	}
+
 	r.slogger.Log(ctx, slog.LevelDebug,
 		"desktop enabled set by control server",
-		"desktop_enabled", r.knapsack.DesktopEnabled(),
+		"desktop_enabled", desktopEnabled,
 	)
 
-	if !r.knapsack.DesktopEnabled() {
+	if !desktopEnabled {
 		// there is no way to "hide" the menu, so we will just kill any existing processes
 		// they will respawn in "silent" mode
 		r.killDesktopProcesses(ctx)
