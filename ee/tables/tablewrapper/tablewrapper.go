@@ -2,6 +2,7 @@ package tablewrapper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/pprof"
@@ -149,6 +150,7 @@ func (wt *wrappedTable) generate(ctx context.Context, queryContext table.QueryCo
 	// we don't want too many calls to the same table piling up.
 	if !wt.workers.TryAcquire(1) {
 		span.AddEvent("no_workers_available")
+		tableHealth.record(wt.name, outcomeNoWorker, 0)
 		return nil, fmt.Errorf("no workers available (limit %d)", numWorkers)
 	}
 
@@ -192,12 +194,24 @@ func (wt *wrappedTable) generate(ctx context.Context, queryContext table.QueryCo
 		observability.TablewrapperQueryCounter.Add(ctx, 1, wt.metricAttrs)
 		if result.err != nil {
 			observability.TablewrapperErrorCounter.Add(ctx, 1, wt.metricAttrs)
+			tableHealth.record(wt.name, outcomeError, time.Since(queryStartTime))
 		} else if len(result.rows) == 0 {
 			observability.TablewrapperEmptyCounter.Add(ctx, 1, wt.metricAttrs)
+			tableHealth.record(wt.name, outcomeEmpty, time.Since(queryStartTime))
+		} else {
+			tableHealth.record(wt.name, outcomeSuccess, time.Since(queryStartTime))
 		}
 		return result.rows, result.err
 	case <-ctx.Done():
 		observability.TablewrapperQueryCounter.Add(ctx, 1, wt.metricAttrs)
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// The caller gave up on the query (e.g. osquery dropped the connection) before our timeout.
+			tableHealth.record(wt.name, outcomeCancelled, time.Since(queryStartTime))
+			span.AddEvent("generate_cancelled")
+			err := fmt.Errorf("querying %s: %w", wt.name, ctx.Err())
+			observability.SetError(span, err)
+			return nil, err
+		}
 		queriedColumns := columnsFromConstraints(queryContext)
 		wt.slogger.Log(ctx, slog.LevelWarn,
 			"query timed out",
@@ -206,6 +220,7 @@ func (wt *wrappedTable) generate(ctx context.Context, queryContext table.QueryCo
 			"query_timeout", genTimeout.String(),
 		)
 		observability.TablewrapperTimeoutCounter.Add(ctx, 1, wt.metricAttrs)
+		tableHealth.record(wt.name, outcomeTimeout, time.Since(queryStartTime))
 		span.AddEvent("generate_timed_out")
 		err := fmt.Errorf("querying %s timed out after %s (queried columns: %v)", wt.name, genTimeout.String(), queriedColumns)
 		observability.SetError(span, err)
