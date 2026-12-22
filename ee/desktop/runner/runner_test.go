@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -24,7 +26,6 @@ import (
 	"github.com/kolide/launcher/v2/ee/consoleuser"
 	"github.com/kolide/launcher/v2/ee/currentprocess"
 	"github.com/kolide/launcher/v2/ee/desktop/user/notify"
-	userserver "github.com/kolide/launcher/v2/ee/desktop/user/server"
 	"github.com/kolide/launcher/v2/ee/presencedetection"
 	"github.com/kolide/launcher/v2/ee/ui/assets"
 	"github.com/kolide/launcher/v2/pkg/backoff"
@@ -514,8 +515,8 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 			mockKnapsack.On("InModernStandby").Return(false)
 			mockKnapsack.On("LocalizationData").Return(types.LocalizationData{}).Maybe()
 			mockKnapsack.On("DebugServerData").Return(false).Maybe()
-			mockKnapsack.On("KolideServerURL").Return(tt.kolideServerURL[0]).Once()  // First call is from New
-			mockKnapsack.On("KolideServerURL").Return(tt.kolideServerURL[1]).Maybe() // Any later calls are from New's menu generation or FlagsChanged
+			mockKnapsack.On("KolideServerURL").Return(tt.kolideServerURL[0]).Once()
+			mockKnapsack.On("KolideServerURL").Return(tt.kolideServerURL[1]).Maybe()
 			mockKnapsack.On("DeviceTrustRebrand").Return(tt.deviceTrustRebrand[0]).Once()
 			mockKnapsack.On("DeviceTrustRebrand").Return(tt.deviceTrustRebrand[1]).Maybe()
 			mockKnapsack.On("DesktopGoMaxProcs").Return(tt.desktopGoMaxProcs[0]).Once()
@@ -527,25 +528,32 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 			r, err := New(mockKnapsack, nil, WithUsersFilesRoot(t.TempDir()), WithAuthToken(authToken))
 			require.NoError(t, err)
 
-			// Stand-in for a running desktop process
+			// Test server for a running desktop process, which counts every request it receives by path
 			socketPath := testUserServerSocketPath(t)
-			shutdownChan := make(chan struct{}, 1)
-			refreshChan := make(chan struct{}, 1)
-			showDesktopChan := make(chan struct{}, 1)
-			userServer, err := userserver.New(multislogger.NewNopLogger(), authToken, socketPath, shutdownChan, showDesktopChan, nil)
+			listener, err := testUserServerListener(t.Context(), socketPath)
 			require.NoError(t, err)
-			userServer.RegisterRefreshListener(func() {
-				select {
-				case refreshChan <- struct{}{}:
-				default:
-				}
-			})
+			var requestCountsLock sync.Mutex
+			requestCounts := make(map[string]int)
+			testServer := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					requestCountsLock.Lock()
+					requestCounts[req.URL.Path]++
+					requestCountsLock.Unlock()
+					w.WriteHeader(http.StatusOK)
+				}),
+			}
 			go func() {
-				userServer.Serve()
+				testServer.Serve(listener)
 			}()
 			t.Cleanup(func() {
-				userServer.Shutdown(context.Background())
+				testServer.Shutdown(context.Background())
 			})
+
+			currentRequestCounts := func() map[string]int {
+				requestCountsLock.Lock()
+				defer requestCountsLock.Unlock()
+				return maps.Clone(requestCounts)
+			}
 
 			trackProcess := func() {
 				r.uidProcs["test-uid"] = processRecord{
@@ -554,62 +562,50 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 				}
 			}
 
-			requireNoAction := func(t *testing.T) {
-				select {
-				case <-shutdownChan:
-					t.Fatal("desktop process was asked to shut down even though no flag value changed")
-				case <-refreshChan:
-					t.Fatal("desktop process was asked to refresh even though no flag value changed")
-				case <-showDesktopChan:
-					t.Fatal("desktop process was asked to show the desktop even though no flag value changed")
-				case <-time.After(1 * time.Second):
-				}
-				require.Len(t, r.uidProcs, 1)
+			var expectedPath string
+			switch {
+			case tt.expectedRestart:
+				expectedPath = "/shutdown"
+			case tt.expectedRefresh:
+				expectedPath = "/refresh"
+			case tt.expectedShowDesktop:
+				expectedPath = "/show"
+			}
+			expectedRequestCounts := make(map[string]int)
+			if expectedPath != "" {
+				expectedRequestCounts[expectedPath] = 1
 			}
 
 			trackProcess()
 			r.FlagsChanged(t.Context(), tt.changedFlags...)
 
-			switch {
-			case tt.expectedRestart:
-				select {
-				case <-shutdownChan:
-				case <-time.After(5 * time.Second):
-					t.Fatal("desktop process was not asked to shut down")
-				}
+			// Confirm calls to desktop server happened as expected
+			if expectedPath != "" {
+				require.Eventually(t, func() bool {
+					return currentRequestCounts()[expectedPath] > 0
+				}, 5*time.Second, 50*time.Millisecond, "desktop process was not sent %s", expectedPath)
+			} else {
+				time.Sleep(1 * time.Second)
+			}
+			require.Equal(t, expectedRequestCounts, currentRequestCounts(), "desktop process received unexpected requests")
 
+			if tt.expectedRestart {
 				// Untracked processes are respawned, with the new flag value, on the next update interval
 				require.Empty(t, r.uidProcs)
-			case tt.expectedRefresh:
-				select {
-				case <-refreshChan:
-				case <-shutdownChan:
-					t.Fatal("desktop process was asked to shut down instead of refreshing")
-				case <-time.After(5 * time.Second):
-					t.Fatal("desktop process was not asked to refresh")
-				}
+			} else {
 				require.Len(t, r.uidProcs, 1)
-			case tt.expectedShowDesktop:
-				select {
-				case <-showDesktopChan:
-				case <-shutdownChan:
-					t.Fatal("desktop process was asked to shut down instead of showing the desktop")
-				case <-time.After(5 * time.Second):
-					t.Fatal("desktop process was not asked to show the desktop")
-				}
-				require.Len(t, r.uidProcs, 1)
-			default:
-				requireNoAction(t)
 			}
 
 			if !tt.repeatCall {
 				return
 			}
 
-			// A repeat call should do nothing if none of the flag values have changed
+			// A repeat call should send no further requests if none of the flag values have changed
 			trackProcess()
 			r.FlagsChanged(t.Context(), tt.changedFlags...)
-			requireNoAction(t)
+			time.Sleep(1 * time.Second)
+			require.Equal(t, expectedRequestCounts, currentRequestCounts(), "desktop process received requests on a repeat call even though no flag value changed")
+			require.Len(t, r.uidProcs, 1)
 		})
 	}
 }
