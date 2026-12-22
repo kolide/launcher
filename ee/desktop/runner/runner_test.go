@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -24,7 +26,6 @@ import (
 	"github.com/kolide/launcher/v2/ee/consoleuser"
 	"github.com/kolide/launcher/v2/ee/currentprocess"
 	"github.com/kolide/launcher/v2/ee/desktop/user/notify"
-	userserver "github.com/kolide/launcher/v2/ee/desktop/user/server"
 	"github.com/kolide/launcher/v2/ee/presencedetection"
 	"github.com/kolide/launcher/v2/ee/ui/assets"
 	"github.com/kolide/launcher/v2/pkg/backoff"
@@ -364,54 +365,249 @@ func Test_writeIconFiles(t *testing.T) {
 	require.Equal(t, deviceTrustIconData(), deviceTrustIcon)
 }
 
-func TestFlagsChanged_DeviceTrustRebrand(t *testing.T) {
+func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 	t.Parallel()
 
-	mockKnapsack := mocks.NewKnapsack(t)
-	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopEnabled)
-	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopGoMaxProcs)
-	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopUpdateInterval)
-	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.KolideServerURL)
-	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DeviceTrustRebrand)
-	mockKnapsack.On("DesktopUpdateInterval").Return(time.Millisecond * 250)
-	mockKnapsack.On("DesktopMenuRefreshInterval").Return(time.Millisecond * 250)
-	mockKnapsack.On("KolideServerURL").Return("somewhere-over-the-rainbow.example.com")
-	mockKnapsack.On("Slogger").Return(multislogger.NewNopLogger())
-	mockKnapsack.On("InModernStandby").Return(false)
-	mockKnapsack.On("LocalizationData").Return(types.LocalizationData{}).Maybe()
-	mockKnapsack.On("DeviceTrustRebrand").Return(true)
-
-	authToken := ulid.New()
-	r, err := New(mockKnapsack, nil, WithUsersFilesRoot(t.TempDir()), WithAuthToken(authToken))
-	require.NoError(t, err)
-
-	// Stand-in for a running desktop process
-	socketPath := testUserServerSocketPath(t)
-	shutdownChan := make(chan struct{}, 1)
-	userServer, err := userserver.New(multislogger.NewNopLogger(), authToken, socketPath, shutdownChan, nil, nil)
-	require.NoError(t, err)
-	go func() {
-		userServer.Serve()
-	}()
-	t.Cleanup(func() {
-		userServer.Shutdown(context.Background())
-	})
-
-	r.uidProcs["test-uid"] = processRecord{
-		Process:    &os.Process{},
-		socketPath: socketPath,
+	// The control server passes every flag to FlagsChanged, whether or not it changed
+	allFlags := []keys.FlagKey{
+		keys.DesktopEnabled,
+		keys.DesktopGoMaxProcs,
+		keys.DesktopUpdateInterval,
+		keys.KolideServerURL,
+		keys.DeviceTrustRebrand,
 	}
 
-	r.FlagsChanged(t.Context(), keys.DeviceTrustRebrand)
+	// Each [2] pair is {value at New, value at FlagsChanged}
+	for _, tt := range []struct {
+		name                string
+		changedFlags        []keys.FlagKey
+		deviceTrustRebrand  [2]bool
+		desktopGoMaxProcs   [2]int
+		desktopEnabled      [2]bool
+		kolideServerURL     [2]string
+		expectedRestart     bool
+		expectedRefresh     bool
+		expectedShowDesktop bool
+		repeatCall          bool // repeatCall calls FlagsChanged a second time with the same flag values, and expects no further action
+	}{
+		{
+			name:               "device trust rebrand changed, desktop processes restart",
+			changedFlags:       []keys.FlagKey{keys.DeviceTrustRebrand},
+			deviceTrustRebrand: [2]bool{false, true},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+			expectedRestart:    true,
+		},
+		{
+			name:               "device trust rebrand unchanged, desktop processes do not restart",
+			changedFlags:       []keys.FlagKey{keys.DeviceTrustRebrand},
+			deviceTrustRebrand: [2]bool{true, true},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+			expectedRestart:    false,
+		},
+		{
+			name:               "desktop go max procs changed, desktop processes restart",
+			changedFlags:       []keys.FlagKey{keys.DesktopGoMaxProcs},
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 4},
+			desktopEnabled:     [2]bool{true, true},
+			expectedRestart:    true,
+		},
+		{
+			name:               "desktop go max procs unchanged, desktop processes do not restart",
+			changedFlags:       []keys.FlagKey{keys.DesktopGoMaxProcs},
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+			expectedRestart:    false,
+		},
+		{
+			name:               "desktop enabled changed to false, desktop processes restart",
+			changedFlags:       []keys.FlagKey{keys.DesktopEnabled},
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, false},
+			expectedRestart:    true,
+		},
+		{
+			name:               "desktop enabled unchanged false, desktop processes do not restart",
+			changedFlags:       []keys.FlagKey{keys.DesktopEnabled},
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{false, false},
+			expectedRestart:    false,
+		},
+		{
+			name:               "kolide server url changed, desktop menu refreshes",
+			changedFlags:       []keys.FlagKey{keys.KolideServerURL},
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+			kolideServerURL:    [2]string{"old.example.com", "new.example.com"},
+			expectedRefresh:    true,
+		},
+		{
+			name:               "kolide server url unchanged, desktop menu does not refresh",
+			changedFlags:       []keys.FlagKey{keys.KolideServerURL},
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+			kolideServerURL:    [2]string{"old.example.com", "old.example.com"},
+			expectedRefresh:    false,
+		},
+		{
+			name:                "desktop enabled changed to true, desktop processes are shown",
+			changedFlags:        []keys.FlagKey{keys.DesktopEnabled},
+			deviceTrustRebrand:  [2]bool{false, false},
+			desktopGoMaxProcs:   [2]int{2, 2},
+			desktopEnabled:      [2]bool{false, true},
+			expectedShowDesktop: true,
+		},
+		{
+			name:               "desktop enabled unchanged true, desktop processes are not shown",
+			changedFlags:       []keys.FlagKey{keys.DesktopEnabled},
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+		},
+		{
+			name:               "all flags passed and none changed, desktop processes take no action",
+			changedFlags:       allFlags,
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+			kolideServerURL:    [2]string{"old.example.com", "old.example.com"},
+		},
+		{
+			name:               "all flags passed and several changed, desktop processes restart once and not again on a repeat call",
+			changedFlags:       allFlags,
+			deviceTrustRebrand: [2]bool{false, true},
+			desktopGoMaxProcs:  [2]int{2, 4},
+			desktopEnabled:     [2]bool{true, false},
+			kolideServerURL:    [2]string{"old.example.com", "old.example.com"},
+			expectedRestart:    true,
+			repeatCall:         true,
+		},
+		{
+			name:                "all flags passed and only desktop enabled changed to true, desktop processes are shown and not again on a repeat call",
+			changedFlags:        allFlags,
+			deviceTrustRebrand:  [2]bool{true, true},
+			desktopGoMaxProcs:   [2]int{2, 2},
+			desktopEnabled:      [2]bool{false, true},
+			kolideServerURL:     [2]string{"old.example.com", "old.example.com"},
+			expectedShowDesktop: true,
+			repeatCall:          true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	select {
-	case <-shutdownChan:
-	case <-time.After(5 * time.Second):
-		t.Fatal("desktop process was not asked to shut down")
+			mockKnapsack := mocks.NewKnapsack(t)
+			mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopEnabled)
+			mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopGoMaxProcs)
+			mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopUpdateInterval)
+			mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.KolideServerURL)
+			mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DeviceTrustRebrand)
+			mockKnapsack.On("DesktopUpdateInterval").Return(time.Millisecond * 250)
+			mockKnapsack.On("DesktopMenuRefreshInterval").Return(time.Millisecond * 250)
+			mockKnapsack.On("Slogger").Return(multislogger.NewNopLogger())
+			mockKnapsack.On("InModernStandby").Return(false)
+			mockKnapsack.On("LocalizationData").Return(types.LocalizationData{}).Maybe()
+			mockKnapsack.On("DebugServerData").Return(false).Maybe()
+			mockKnapsack.On("KolideServerURL").Return(tt.kolideServerURL[0]).Once()
+			mockKnapsack.On("KolideServerURL").Return(tt.kolideServerURL[1]).Maybe()
+			mockKnapsack.On("DeviceTrustRebrand").Return(tt.deviceTrustRebrand[0]).Once()
+			mockKnapsack.On("DeviceTrustRebrand").Return(tt.deviceTrustRebrand[1]).Maybe()
+			mockKnapsack.On("DesktopGoMaxProcs").Return(tt.desktopGoMaxProcs[0]).Once()
+			mockKnapsack.On("DesktopGoMaxProcs").Return(tt.desktopGoMaxProcs[1]).Maybe()
+			mockKnapsack.On("DesktopEnabled").Return(tt.desktopEnabled[0]).Once()
+			mockKnapsack.On("DesktopEnabled").Return(tt.desktopEnabled[1]).Maybe()
+
+			authToken := ulid.New()
+			r, err := New(mockKnapsack, nil, WithUsersFilesRoot(t.TempDir()), WithAuthToken(authToken))
+			require.NoError(t, err)
+
+			// Test server for a running desktop process, which counts every request it receives by path
+			socketPath := testUserServerSocketPath(t)
+			listener, err := testUserServerListener(t.Context(), socketPath)
+			require.NoError(t, err)
+			var requestCountsLock sync.Mutex
+			requestCounts := make(map[string]int)
+			testServer := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					requestCountsLock.Lock()
+					requestCounts[req.URL.Path]++
+					requestCountsLock.Unlock()
+					w.WriteHeader(http.StatusOK)
+				}),
+			}
+			go func() {
+				testServer.Serve(listener)
+			}()
+			t.Cleanup(func() {
+				testServer.Shutdown(context.Background())
+			})
+
+			currentRequestCounts := func() map[string]int {
+				requestCountsLock.Lock()
+				defer requestCountsLock.Unlock()
+				return maps.Clone(requestCounts)
+			}
+
+			trackProcess := func() {
+				r.uidProcs["test-uid"] = processRecord{
+					Process:    &os.Process{},
+					socketPath: socketPath,
+				}
+			}
+
+			var expectedPath string
+			switch {
+			case tt.expectedRestart:
+				expectedPath = "/shutdown"
+			case tt.expectedRefresh:
+				expectedPath = "/refresh"
+			case tt.expectedShowDesktop:
+				expectedPath = "/show"
+			}
+			expectedRequestCounts := make(map[string]int)
+			if expectedPath != "" {
+				expectedRequestCounts[expectedPath] = 1
+			}
+
+			trackProcess()
+			r.FlagsChanged(t.Context(), tt.changedFlags...)
+
+			// Confirm calls to desktop server happened as expected
+			if expectedPath != "" {
+				require.Eventually(t, func() bool {
+					return currentRequestCounts()[expectedPath] > 0
+				}, 5*time.Second, 50*time.Millisecond, "desktop process was not sent %s", expectedPath)
+			} else {
+				time.Sleep(1 * time.Second)
+			}
+			require.Equal(t, expectedRequestCounts, currentRequestCounts(), "desktop process received unexpected requests")
+
+			if tt.expectedRestart {
+				// Untracked processes are respawned, with the new flag value, on the next update interval
+				require.Empty(t, r.uidProcs)
+			} else {
+				require.Len(t, r.uidProcs, 1)
+			}
+
+			if !tt.repeatCall {
+				return
+			}
+
+			// A repeat call should send no further requests if none of the flag values have changed
+			trackProcess()
+			r.FlagsChanged(t.Context(), tt.changedFlags...)
+			time.Sleep(1 * time.Second)
+			require.Equal(t, expectedRequestCounts, currentRequestCounts(), "desktop process received requests on a repeat call even though no flag value changed")
+			require.Len(t, r.uidProcs, 1)
+		})
 	}
-
-	// Untracked processes are respawned, with the new flag value, on the next update interval
-	require.Empty(t, r.uidProcs)
 }
 
 func testUserServerSocketPath(t *testing.T) string {
@@ -462,9 +658,11 @@ func TestUpdate(t *testing.T) {
 			mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopUpdateInterval)
 			mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.KolideServerURL)
 			mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DeviceTrustRebrand)
+			mockKnapsack.On("DeviceTrustRebrand").Return(false)
 			mockKnapsack.On("DesktopUpdateInterval").Return(time.Millisecond * 250)
 			mockKnapsack.On("DesktopMenuRefreshInterval").Return(time.Millisecond * 250)
 			mockKnapsack.On("DesktopGoMaxProcs").Return(2).Maybe()
+			mockKnapsack.On("DesktopEnabled").Return(true)
 			mockKnapsack.On("KolideServerURL").Return("somewhere-over-the-rainbow.example.com")
 			mockKnapsack.On("Slogger").Return(multislogger.NewNopLogger())
 			mockKnapsack.On("InModernStandby").Return(false)
@@ -502,6 +700,7 @@ func TestSendNotification_NoProcessesYet(t *testing.T) {
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopUpdateInterval)
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.KolideServerURL)
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DeviceTrustRebrand)
+	mockKnapsack.On("DeviceTrustRebrand").Return(false)
 	mockKnapsack.On("DesktopUpdateInterval").Return(time.Millisecond * 250)
 	mockKnapsack.On("DesktopMenuRefreshInterval").Return(time.Millisecond * 250)
 	mockKnapsack.On("DesktopGoMaxProcs").Return(2).Maybe()
@@ -647,9 +846,11 @@ func Test_writeLocalizationFile(t *testing.T) {
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopUpdateInterval)
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.KolideServerURL)
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DeviceTrustRebrand)
+	mockKnapsack.On("DeviceTrustRebrand").Return(false)
 	mockKnapsack.On("DesktopUpdateInterval").Return(time.Millisecond * 250)
 	mockKnapsack.On("DesktopMenuRefreshInterval").Return(time.Millisecond * 250)
 	mockKnapsack.On("DesktopGoMaxProcs").Return(2).Maybe()
+	mockKnapsack.On("DesktopEnabled").Return(true)
 	mockKnapsack.On("KolideServerURL").Return("somewhere-over-the-rainbow.example.com")
 	mockKnapsack.On("Slogger").Return(multislogger.NewNopLogger())
 	mockKnapsack.On("InModernStandby").Return(false).Maybe()
@@ -687,9 +888,11 @@ func Test_Ping_writesLocalizationFile(t *testing.T) {
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DesktopUpdateInterval)
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.KolideServerURL)
 	mockKnapsack.On("RegisterChangeObserver", mock.Anything, keys.DeviceTrustRebrand)
+	mockKnapsack.On("DeviceTrustRebrand").Return(false)
 	mockKnapsack.On("DesktopUpdateInterval").Return(time.Millisecond * 250)
 	mockKnapsack.On("DesktopMenuRefreshInterval").Return(time.Millisecond * 250)
 	mockKnapsack.On("DesktopGoMaxProcs").Return(2).Maybe()
+	mockKnapsack.On("DesktopEnabled").Return(true)
 	mockKnapsack.On("KolideServerURL").Return("somewhere-over-the-rainbow.example.com")
 	mockKnapsack.On("Slogger").Return(multislogger.NewNopLogger())
 	mockKnapsack.On("InModernStandby").Return(false)
