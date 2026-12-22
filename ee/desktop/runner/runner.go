@@ -672,21 +672,26 @@ func (r *DesktopUsersProcessesRunner) FlagsChanged(ctx context.Context, flagKeys
 		r.updateIntervalChanged(ctx, r.knapsack.DesktopUpdateInterval())
 	}
 
-	// Handle DeviceTrustRebrand changes -- only restarting if the flag has actually changed
+	// Next, check all flags that might require restarting the desktop processes
+	// if their values changed.
+	shouldRestart := false
+
+	// If the DT rebrand flag has changed, we have to restart the desktop processes
+	// so they display the correct icons.
 	if keys.Contains(flagKeys, keys.DeviceTrustRebrand) {
 		newValue := r.knapsack.DeviceTrustRebrand()
 		if oldValue := r.deviceTrustRebrand.Swap(newValue); oldValue != newValue {
 			r.slogger.Log(ctx, slog.LevelInfo,
 				"device trust rebrand changed by control server, restarting desktop processes",
-				"device_trust_rebrand", newValue,
+				"new_device_trust_rebrand", newValue,
+				"old_device_trust_rebrand", oldValue,
 			)
-			// processes restart with the new icons on the next update interval
-			r.killDesktopProcesses(ctx)
-			return
+			shouldRestart = true
 		}
 	}
 
-	// Handle DesktopGoMaxProcs changes -- only restarting if the flag has actually changed
+	// If the GOMAXPROCS desktop value has changed, we have to restart the processes
+	// for the new GOMAXPROCS value to apply.
 	if keys.Contains(flagKeys, keys.DesktopGoMaxProcs) {
 		newValue := int64(r.knapsack.DesktopGoMaxProcs())
 		if oldValue := r.desktopGoMaxProcs.Swap(newValue); oldValue != newValue {
@@ -695,37 +700,45 @@ func (r *DesktopUsersProcessesRunner) FlagsChanged(ctx context.Context, flagKeys
 				"new_value", newValue,
 				"old_value", oldValue,
 			)
-			// Kill existing processes so they restart with the new GOMAXPROCS limit
-			r.killDesktopProcesses(ctx)
-			// Note: processes will automatically restart on the next update interval
-			return
+			shouldRestart = true
 		}
 	}
 
-	// Handle DesktopEnabled changes
-	if !keys.Contains(flagKeys, keys.DesktopEnabled) {
-		return
+	// If DesktopEnabled has changed, then we MIGHT need to restart existing processes.
+	// If DesktopEnabled has changed from false to true, then we can call the "show"
+	// server endpoint without restarting the processes. It's not possible to "hide",
+	// however, so if DesktopEnabled has changed from true to false, we instead have to kill
+	// the existing processes so they respawn in "silent" mode.
+	desktopEnabledChanged := false
+	if keys.Contains(flagKeys, keys.DesktopEnabled) {
+		desktopEnabled := r.knapsack.DesktopEnabled()
+		if oldValue := r.desktopEnabled.Swap(desktopEnabled); oldValue != desktopEnabled {
+			desktopEnabledChanged = true
+			r.slogger.Log(ctx, slog.LevelDebug,
+				"desktop enabled set by control server",
+				"new_desktop_enabled", desktopEnabled,
+				"old_desktop_enabled", oldValue,
+			)
+			if !desktopEnabled {
+				// Need to hide the menu, have to kill existing processes.
+				shouldRestart = true
+			}
+		}
 	}
 
-	desktopEnabled := r.knapsack.DesktopEnabled()
-	if oldValue := r.desktopEnabled.Swap(desktopEnabled); oldValue == desktopEnabled {
-		return
-	}
-
-	r.slogger.Log(ctx, slog.LevelDebug,
-		"desktop enabled set by control server",
-		"desktop_enabled", desktopEnabled,
-	)
-
-	if !desktopEnabled {
-		// there is no way to "hide" the menu, so we will just kill any existing processes
-		// they will respawn in "silent" mode
+	// Handle all required restarts
+	if shouldRestart {
+		// Processes will automatically restart on the next update interval
 		r.killDesktopProcesses(ctx)
 		return
 	}
 
-	// DesktopEnabled() == true
-	// Tell any running desktop user processes that they should show the menu
+	if !desktopEnabledChanged {
+		return
+	}
+
+	// DesktopEnabled() has just changed to true --
+	// tell any running desktop user processes that they should show the menu
 	r.uidProcsLock.Lock()
 	defer r.uidProcsLock.Unlock()
 	for uid, proc := range r.uidProcs {

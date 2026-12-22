@@ -367,20 +367,31 @@ func Test_writeIconFiles(t *testing.T) {
 func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 	t.Parallel()
 
+	// The control server passes every flag to FlagsChanged, whether or not it changed
+	allFlags := []keys.FlagKey{
+		keys.DesktopEnabled,
+		keys.DesktopGoMaxProcs,
+		keys.DesktopUpdateInterval,
+		keys.KolideServerURL,
+		keys.DeviceTrustRebrand,
+	}
+
 	// Each [2] pair is {value at New, value at FlagsChanged}
 	for _, tt := range []struct {
-		name               string
-		changedFlag        keys.FlagKey
-		deviceTrustRebrand [2]bool
-		desktopGoMaxProcs  [2]int
-		desktopEnabled     [2]bool
-		kolideServerURL    [2]string
-		expectedRestart    bool
-		expectedRefresh    bool
+		name                string
+		changedFlags        []keys.FlagKey
+		deviceTrustRebrand  [2]bool
+		desktopGoMaxProcs   [2]int
+		desktopEnabled      [2]bool
+		kolideServerURL     [2]string
+		expectedRestart     bool
+		expectedRefresh     bool
+		expectedShowDesktop bool
+		repeatCall          bool // repeatCall calls FlagsChanged a second time with the same flag values, and expects no further action
 	}{
 		{
 			name:               "device trust rebrand changed, desktop processes restart",
-			changedFlag:        keys.DeviceTrustRebrand,
+			changedFlags:       []keys.FlagKey{keys.DeviceTrustRebrand},
 			deviceTrustRebrand: [2]bool{false, true},
 			desktopGoMaxProcs:  [2]int{2, 2},
 			desktopEnabled:     [2]bool{true, true},
@@ -388,7 +399,7 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 		},
 		{
 			name:               "device trust rebrand unchanged, desktop processes do not restart",
-			changedFlag:        keys.DeviceTrustRebrand,
+			changedFlags:       []keys.FlagKey{keys.DeviceTrustRebrand},
 			deviceTrustRebrand: [2]bool{true, true},
 			desktopGoMaxProcs:  [2]int{2, 2},
 			desktopEnabled:     [2]bool{true, true},
@@ -396,7 +407,7 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 		},
 		{
 			name:               "desktop go max procs changed, desktop processes restart",
-			changedFlag:        keys.DesktopGoMaxProcs,
+			changedFlags:       []keys.FlagKey{keys.DesktopGoMaxProcs},
 			deviceTrustRebrand: [2]bool{false, false},
 			desktopGoMaxProcs:  [2]int{2, 4},
 			desktopEnabled:     [2]bool{true, true},
@@ -404,7 +415,7 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 		},
 		{
 			name:               "desktop go max procs unchanged, desktop processes do not restart",
-			changedFlag:        keys.DesktopGoMaxProcs,
+			changedFlags:       []keys.FlagKey{keys.DesktopGoMaxProcs},
 			deviceTrustRebrand: [2]bool{false, false},
 			desktopGoMaxProcs:  [2]int{2, 2},
 			desktopEnabled:     [2]bool{true, true},
@@ -412,7 +423,7 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 		},
 		{
 			name:               "desktop enabled changed to false, desktop processes restart",
-			changedFlag:        keys.DesktopEnabled,
+			changedFlags:       []keys.FlagKey{keys.DesktopEnabled},
 			deviceTrustRebrand: [2]bool{false, false},
 			desktopGoMaxProcs:  [2]int{2, 2},
 			desktopEnabled:     [2]bool{true, false},
@@ -420,7 +431,7 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 		},
 		{
 			name:               "desktop enabled unchanged false, desktop processes do not restart",
-			changedFlag:        keys.DesktopEnabled,
+			changedFlags:       []keys.FlagKey{keys.DesktopEnabled},
 			deviceTrustRebrand: [2]bool{false, false},
 			desktopGoMaxProcs:  [2]int{2, 2},
 			desktopEnabled:     [2]bool{false, false},
@@ -428,7 +439,7 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 		},
 		{
 			name:               "kolide server url changed, desktop menu refreshes",
-			changedFlag:        keys.KolideServerURL,
+			changedFlags:       []keys.FlagKey{keys.KolideServerURL},
 			deviceTrustRebrand: [2]bool{false, false},
 			desktopGoMaxProcs:  [2]int{2, 2},
 			desktopEnabled:     [2]bool{true, true},
@@ -437,12 +448,55 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 		},
 		{
 			name:               "kolide server url unchanged, desktop menu does not refresh",
-			changedFlag:        keys.KolideServerURL,
+			changedFlags:       []keys.FlagKey{keys.KolideServerURL},
 			deviceTrustRebrand: [2]bool{false, false},
 			desktopGoMaxProcs:  [2]int{2, 2},
 			desktopEnabled:     [2]bool{true, true},
 			kolideServerURL:    [2]string{"old.example.com", "old.example.com"},
 			expectedRefresh:    false,
+		},
+		{
+			name:                "desktop enabled changed to true, desktop processes are shown",
+			changedFlags:        []keys.FlagKey{keys.DesktopEnabled},
+			deviceTrustRebrand:  [2]bool{false, false},
+			desktopGoMaxProcs:   [2]int{2, 2},
+			desktopEnabled:      [2]bool{false, true},
+			expectedShowDesktop: true,
+		},
+		{
+			name:               "desktop enabled unchanged true, desktop processes are not shown",
+			changedFlags:       []keys.FlagKey{keys.DesktopEnabled},
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+		},
+		{
+			name:               "all flags passed and none changed, desktop processes take no action",
+			changedFlags:       allFlags,
+			deviceTrustRebrand: [2]bool{false, false},
+			desktopGoMaxProcs:  [2]int{2, 2},
+			desktopEnabled:     [2]bool{true, true},
+			kolideServerURL:    [2]string{"old.example.com", "old.example.com"},
+		},
+		{
+			name:               "all flags passed and several changed, desktop processes restart once and not again on a repeat call",
+			changedFlags:       allFlags,
+			deviceTrustRebrand: [2]bool{false, true},
+			desktopGoMaxProcs:  [2]int{2, 4},
+			desktopEnabled:     [2]bool{true, false},
+			kolideServerURL:    [2]string{"old.example.com", "old.example.com"},
+			expectedRestart:    true,
+			repeatCall:         true,
+		},
+		{
+			name:                "all flags passed and only desktop enabled changed to true, desktop processes are shown and not again on a repeat call",
+			changedFlags:        allFlags,
+			deviceTrustRebrand:  [2]bool{true, true},
+			desktopGoMaxProcs:   [2]int{2, 2},
+			desktopEnabled:      [2]bool{false, true},
+			kolideServerURL:     [2]string{"old.example.com", "old.example.com"},
+			expectedShowDesktop: true,
+			repeatCall:          true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -477,7 +531,8 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 			socketPath := testUserServerSocketPath(t)
 			shutdownChan := make(chan struct{}, 1)
 			refreshChan := make(chan struct{}, 1)
-			userServer, err := userserver.New(multislogger.NewNopLogger(), authToken, socketPath, shutdownChan, nil, nil)
+			showDesktopChan := make(chan struct{}, 1)
+			userServer, err := userserver.New(multislogger.NewNopLogger(), authToken, socketPath, shutdownChan, showDesktopChan, nil)
 			require.NoError(t, err)
 			userServer.RegisterRefreshListener(func() {
 				select {
@@ -492,12 +547,28 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 				userServer.Shutdown(context.Background())
 			})
 
-			r.uidProcs["test-uid"] = processRecord{
-				Process:    &os.Process{},
-				socketPath: socketPath,
+			trackProcess := func() {
+				r.uidProcs["test-uid"] = processRecord{
+					Process:    &os.Process{},
+					socketPath: socketPath,
+				}
 			}
 
-			r.FlagsChanged(t.Context(), tt.changedFlag)
+			requireNoAction := func(t *testing.T) {
+				select {
+				case <-shutdownChan:
+					t.Fatal("desktop process was asked to shut down even though no flag value changed")
+				case <-refreshChan:
+					t.Fatal("desktop process was asked to refresh even though no flag value changed")
+				case <-showDesktopChan:
+					t.Fatal("desktop process was asked to show the desktop even though no flag value changed")
+				case <-time.After(1 * time.Second):
+				}
+				require.Len(t, r.uidProcs, 1)
+			}
+
+			trackProcess()
+			r.FlagsChanged(t.Context(), tt.changedFlags...)
 
 			switch {
 			case tt.expectedRestart:
@@ -518,16 +589,27 @@ func TestFlagsChanged_OnlyActsWhenActuallyChanged(t *testing.T) {
 					t.Fatal("desktop process was not asked to refresh")
 				}
 				require.Len(t, r.uidProcs, 1)
-			default:
+			case tt.expectedShowDesktop:
 				select {
+				case <-showDesktopChan:
 				case <-shutdownChan:
-					t.Fatal("desktop process was asked to shut down even though the flag value did not change")
-				case <-refreshChan:
-					t.Fatal("desktop process was asked to refresh even though the flag value did not change")
-				case <-time.After(1 * time.Second):
+					t.Fatal("desktop process was asked to shut down instead of showing the desktop")
+				case <-time.After(5 * time.Second):
+					t.Fatal("desktop process was not asked to show the desktop")
 				}
 				require.Len(t, r.uidProcs, 1)
+			default:
+				requireNoAction(t)
 			}
+
+			if !tt.repeatCall {
+				return
+			}
+
+			// A repeat call should do nothing if none of the flag values have changed
+			trackProcess()
+			r.FlagsChanged(t.Context(), tt.changedFlags...)
+			requireNoAction(t)
 		})
 	}
 }
