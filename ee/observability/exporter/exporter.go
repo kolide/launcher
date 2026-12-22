@@ -63,6 +63,7 @@ type TelemetryExporter struct {
 	ctx                       context.Context // nolint:containedctx
 	cancel                    context.CancelFunc
 	interrupted               atomic.Bool
+	providerBuilt             atomic.Bool
 }
 
 // NewTelemetryExporter sets up our telemetry (traces and soon metrics) to be exported via OTLP over HTTP.
@@ -181,6 +182,10 @@ func (t *TelemetryExporter) addAttributesFromOsquery() {
 		enrollmentDetails := t.knapsack.GetEnrollmentDetails()
 		if hasRequiredEnrollmentDetails(enrollmentDetails) {
 			t.addAttributesFromEnrollmentDetails(enrollmentDetails)
+
+			if t.providerBuilt.Load() {
+				t.setNewGlobalProvider(true)
+			}
 			return
 		}
 
@@ -217,6 +222,8 @@ func (t *TelemetryExporter) addAttributesFromEnrollmentDetails(details types.Enr
 func (t *TelemetryExporter) setNewGlobalProvider(rebuildExporter bool) {
 	t.attrLock.RLock()
 	defer t.attrLock.RUnlock()
+
+	t.providerBuilt.Store(true)
 
 	// Make sure we have the most up-to-date gomaxprocs attr -- fetch it fresh every time.
 	// Calling GOMAXPROCS with value `0` does not change the value of this variable;
@@ -466,6 +473,7 @@ func (t *TelemetryExporter) FlagsChanged(ctx context.Context, flagKeys ...keys.F
 				}
 			}
 			t.enabled = false
+			t.providerBuilt.Store(false)
 			t.slogger.Log(ctx, slog.LevelDebug,
 				"disabling telemetry export",
 			)
